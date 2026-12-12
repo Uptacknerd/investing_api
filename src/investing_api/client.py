@@ -33,6 +33,11 @@ _HOME_URL = "https://www.investing.com/"
 _POPUP_URL = "https://www.investing.com/members-admin/auth/getSignInPopUp"
 _LOGIN_URL = "https://www.investing.com/members-admin/auth/signInByEmail"
 _LOGOUT_URL = "https://www.investing.com/next/user/sign-out"
+_LOGIN_TOKEN = "12345"
+_AUTH_COMPLETE_ACTION = json.dumps(
+    {"type": "topBar", "location": {"path": "/", "search": "", "hash": ""}, "mmID": 1},
+    separators=(",", ":"),
+)
 _HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -110,9 +115,12 @@ class InvestingClient:
                 popup.raise_for_status()
                 response = await client.post(
                     _LOGIN_URL,
-                    data={
-                        "loginFormUser_email": username,
-                        "loginForm_password": password,
+                    files={
+                        "email": (None, username),
+                        "password": (None, password),
+                        "logintoken": (None, _LOGIN_TOKEN),
+                        "includeTranslations": (None, "true"),
+                        "onAuthCompleteAction": (None, _AUTH_COMPLETE_ACTION),
                     },
                 )
             except httpx.HTTPError as exc:
