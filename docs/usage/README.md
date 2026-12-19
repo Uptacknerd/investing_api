@@ -1,8 +1,8 @@
 # Using investing-api
 
 The public entry point is `InvestingClient`. Its supported operations are
-authentication, managing the resulting session, and sign-out. The package does
-not implement account or investment data access.
+authentication, managing the resulting session, sign-out, and instrument
+search. The package does not implement account or investment data access.
 
 ## Create and close a client
 
@@ -94,6 +94,64 @@ async with InvestingClient() as client:
 `logout()` is a no-op when no session is available. It raises `LogoutError` if
 the sign-out request fails. Applications that persist sessions should delete
 their stored copy after successful sign-out.
+
+## Search instruments
+
+Call `search(query)` to look up instruments by name, symbol, or ISIN. The
+search endpoint is public: no login is required.
+
+```python
+import asyncio
+
+from investing_api import InvestingClient
+
+
+async def main() -> None:
+    async with InvestingClient() as client:
+        results = await client.search("FR0000120073")  # Air Liquide ISIN
+        for instrument in results:
+            print(
+                instrument.id,          # cid used in investing.com URLs
+                instrument.symbol,
+                instrument.exchange,
+                instrument.price.last,
+            )
+
+
+asyncio.run(main())
+```
+
+Each result is an `Instrument` with `id`, `symbol`, `display_symbol`, `name`,
+`short_name`, `type`, `isin`, `exchange` (short name, e.g. `"Paris"`),
+`exchange_id`, `country`, `currency`, `link`, `parent_id`, `ticker`,
+`active`, and a `price` (`InstrumentPrice`) with `last`, `change`,
+`change_percent`, `open`, `high`, `low`, `bid`, `ask`, `volume`, 52-week
+range, and `last_price_timestamp`. The same company can appear once per
+listing (exchange/currency).
+
+An empty or whitespace-only query raises `ValueError`. HTTP failures raise
+`ConnectorHTTPError`; unexpected response data raises `ConnectorDataError`.
+See [the endpoint notes](../endpoints/README.md).
+
+### Resolve full exchange names
+
+The search payload only carries the exchange short name and id. Use
+`get_exchanges(exchange_ids)` to get the full name (`"Paris Stock Exchange"`),
+country, and time zone:
+
+```python
+async with InvestingClient() as client:
+    results = await client.search("FR0000120073")
+    exchange_ids = sorted({i.exchange_id for i in results if i.exchange_id})
+    exchanges = {e.id: e for e in await client.get_exchanges(exchange_ids)}
+    for instrument in results:
+        exchange = exchanges[instrument.exchange_id]
+        print(instrument.symbol, exchange.name, exchange.time_zone)
+```
+
+Each `Exchange` has `id`, `name` (long name), `short_name`, `country`,
+`time_zone`, and `market_link`. An empty `exchange_ids` list raises
+`ValueError`.
 
 ## Unsupported contract actions
 

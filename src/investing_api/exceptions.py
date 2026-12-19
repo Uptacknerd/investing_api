@@ -1,7 +1,7 @@
 """Exceptions raised by the Investing.com client."""
 
+from connectors_contract import AuthenticationError as ContractAuthenticationError
 from connectors_contract import (
-    AuthenticationError as ContractAuthenticationError,
     CaptchaRequiredError,
     ConnectorError,
     ConnectorHTTPError,

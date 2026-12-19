@@ -2,9 +2,8 @@
 
 import json
 
-import pytest
-
 import investing_api.client as client_module
+import pytest
 from investing_api import (
     AuthenticationChallengeError,
     AuthenticationError,
