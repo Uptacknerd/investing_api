@@ -48,6 +48,50 @@ GET https://www.investing.com/next/user/sign-out
 It sends the saved cookies and follows redirects. A non-success HTTP response
 raises `LogoutError`. On success, the active client session is cleared.
 
+## Instrument search
+
+`InvestingClient.search(query)` calls the same public endpoint the
+investing.com search box uses:
+
+```text
+GET https://endpoints.investing.com/pd-instruments/v1/instruments/search
+    ?query=<query>&domain_id=1
+```
+
+The endpoint requires no authentication and no cookies; it accepts names,
+symbols, and ISINs (for example `FR0000120073` returns Air Liquide listings
+on Paris, Switzerland, Xetra, London, and Vienna). The response is JSON with
+an `instruments` array; each entry carries `id` (the `cid` used in
+investing.com URLs), `symbol`, `display_symbol`, `long_name`, `short_name`,
+`type`, `ISIN`, `exchange_short_name`, `country`, `currency_code`, `link`,
+`parent_id`, and a `price` object (`last`, `change`, `change_percent`,
+`open`, `high`, `low`, `bid`, `ask`, `volume`, 52-week range, and
+`last_price_timestamp`). Entries are parsed into `Instrument` /
+`InstrumentPrice` dataclasses; items missing `id` or `symbol` are skipped.
+
+The same search box also calls
+`GET https://api.investing.com/api/search/v2/search?q=...&ps=30&rps=30`
+(with a `domain-id: www` header) for news/articles and
+`GET https://endpoints.investing.com/pd-instruments/v1/instruments?instrument_ids=...`
+to refresh quotes for previously found ids; neither is implemented here.
+
+## Exchange lookup
+
+The search payload only contains `exchange_id` and `exchange_short_name`.
+`InvestingClient.get_exchanges(exchange_ids)` resolves the full names through
+the endpoint the site uses for exchange descriptions:
+
+```text
+GET https://endpoints.investing.com/pd-instruments/v1/exchanges
+    ?exchange_ids=<id>&exchange_ids=<id>&domain_id=1
+```
+
+The endpoint requires no authentication. The response is a JSON array; each
+entry carries `id`, `long_name` (e.g. `"Paris Stock Exchange"`), `short_name`,
+`country`, `country_id`, `time_zone`, `market_link`, and `crypto`. Entries are
+parsed into `Exchange` dataclasses; items missing `id` are skipped. Calling
+the endpoint without `exchange_ids` returns HTTP 400.
+
 ## HTTP behavior
 
 Requests use a browser-like user agent, `Origin`, `Referer`, and
@@ -58,4 +102,4 @@ timeout. HTTP 403/429 responses and recognized challenge pages raise
 `ConnectorDataError`.
 
 There are no implemented account, portfolio, position, transaction, or cash
-endpoints in this package.
+endpoints in this package. Instrument search is implemented (see above).

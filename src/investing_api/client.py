@@ -1,9 +1,10 @@
-"""Async HTTP authentication for Investing.com."""
+"""Async HTTP client for Investing.com authentication and instrument search."""
 
 from __future__ import annotations
 
 import json
 from datetime import date
+from typing import Any
 
 import httpx
 from connectors_contract import (
@@ -27,12 +28,14 @@ from investing_api.exceptions import (
     AuthenticationError,
     LogoutError,
 )
-from investing_api.models import InvestingSession
+from investing_api.models import Exchange, Instrument, InstrumentPrice, InvestingSession
 
 _HOME_URL = "https://www.investing.com/"
 _POPUP_URL = "https://www.investing.com/members-admin/auth/getSignInPopUp"
 _LOGIN_URL = "https://www.investing.com/members-admin/auth/signInByEmail"
 _LOGOUT_URL = "https://www.investing.com/next/user/sign-out"
+_SEARCH_URL = "https://endpoints.investing.com/pd-instruments/v1/instruments/search"
+_EXCHANGES_URL = "https://endpoints.investing.com/pd-instruments/v1/exchanges"
 _LOGIN_TOKEN = "12345"
 _AUTH_COMPLETE_ACTION = json.dumps(
     {"type": "topBar", "location": {"path": "/", "search": "", "hash": ""}, "mmID": 1},
@@ -178,6 +181,98 @@ class InvestingClient:
             )
             return LoginOutcome(status=LoginStatus.SUCCESS)
 
+    async def search(self, query: str, *, domain_id: int = 1) -> list[Instrument]:
+        """Search instruments by name, symbol, or ISIN.
+
+        Calls the same public endpoint the investing.com search box uses.
+        The endpoint requires no authentication. Returns one entry per
+        listing (exchange/currency) matching *query*, ordered by the site's
+        relevance ranking. Each result carries ``exchange`` (the short name
+        from the search payload) and ``exchange_id``; use :meth:`get_exchanges`
+        to resolve the full exchange name.
+
+        Raises:
+            ConnectorHTTPError: the request failed at the HTTP level.
+            ConnectorDataError: the response was not in the expected format.
+        """
+        if not query or not query.strip():
+            raise ValueError("query must be a non-empty string")
+        headers = {**_HEADERS, "Referer": _HOME_URL}
+        try:
+            async with httpx.AsyncClient(
+                headers=headers, timeout=self.timeout_seconds
+            ) as client:
+                response = await client.get(
+                    _SEARCH_URL, params={"query": query.strip(), "domain_id": domain_id}
+                )
+                response.raise_for_status()
+        except httpx.HTTPError as exc:
+            raise ConnectorHTTPError(
+                "Investing.com instrument search request failed"
+            ) from exc
+
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise ConnectorDataError(
+                "Investing.com search returned an unexpected non-JSON response"
+            ) from exc
+        if not isinstance(payload, dict) or not isinstance(
+            payload.get("instruments"), list
+        ):
+            raise ConnectorDataError(
+                "Investing.com search returned an unexpected response shape"
+            )
+        return [
+            instrument
+            for item in payload["instruments"]
+            if (instrument := _parse_instrument(item)) is not None
+        ]
+
+    async def get_exchanges(self, exchange_ids: list[int]) -> list[Exchange]:
+        """Resolve exchange ids to exchange details (full name, country, ...).
+
+        Calls the public endpoint the site uses to describe exchanges. The
+        search payload only contains ``exchange_id`` and the short name; this
+        endpoint adds ``long_name`` (e.g. ``"Paris Stock Exchange"``) and the
+        time zone.
+
+        Raises:
+            ConnectorHTTPError: the request failed at the HTTP level.
+            ConnectorDataError: the response was not in the expected format.
+        """
+        if not exchange_ids:
+            raise ValueError("exchange_ids must not be empty")
+        headers = {**_HEADERS, "Referer": _HOME_URL}
+        params = [("exchange_ids", str(exchange_id)) for exchange_id in exchange_ids]
+        params.append(("domain_id", "1"))
+        try:
+            async with httpx.AsyncClient(
+                headers=headers, timeout=self.timeout_seconds
+            ) as client:
+                response = await client.get(_EXCHANGES_URL, params=params)
+                response.raise_for_status()
+        except httpx.HTTPError as exc:
+            raise ConnectorHTTPError(
+                "Investing.com exchange lookup request failed"
+            ) from exc
+
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise ConnectorDataError(
+                "Investing.com exchange lookup returned an unexpected non-JSON response"
+            ) from exc
+        if not isinstance(payload, list):
+            raise ConnectorDataError(
+                "Investing.com exchange lookup returned an unexpected response shape"
+            )
+        return [
+            exchange
+            for item in payload
+            if (exchange := _parse_exchange(item)) is not None
+        ]
+
     async def login_with_2fa(
         self,
         username: str,
@@ -258,5 +353,84 @@ def _serialize_cookies(cookie_jar) -> list[dict[str, object]]:
         }
         for cookie in cookie_jar
     ]
+
+
+def _parse_instrument(item: Any) -> Instrument | None:
+    """Convert one raw search result to an :class:`Instrument`.
+
+    Returns ``None`` when the item lacks the fields required to identify it.
+    """
+    if not isinstance(item, dict):
+        return None
+    try:
+        instrument_id = int(item["id"])
+        symbol = str(item["symbol"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    price_raw = item.get("price") if isinstance(item.get("price"), dict) else {}
+    price = InstrumentPrice(
+        last=_as_float(price_raw.get("last")),
+        change=_as_float(price_raw.get("change")),
+        change_percent=_as_float(price_raw.get("change_percent")),
+        open=_as_float(price_raw.get("open")),
+        high=_as_float(price_raw.get("high")),
+        low=_as_float(price_raw.get("low")),
+        bid=_as_float(price_raw.get("bid")),
+        ask=_as_float(price_raw.get("ask")),
+        volume=_as_int(price_raw.get("volume")),
+        fifty_two_week_high=_as_float(price_raw.get("fifty_two_week_high")),
+        fifty_two_week_low=_as_float(price_raw.get("fifty_two_week_low")),
+        last_price_timestamp=_as_str(price_raw.get("last_price_timestamp")),
+    )
+    parent_id = item.get("parent_id")
+    exchange_id = item.get("exchange_id")
+    return Instrument(
+        id=instrument_id,
+        symbol=symbol,
+        display_symbol=_as_str(item.get("display_symbol")) or symbol,
+        name=_as_str(item.get("long_name")) or _as_str(item.get("short_name")) or symbol,
+        short_name=_as_str(item.get("short_name")) or symbol,
+        type=_as_str(item.get("type")) or "",
+        isin=_as_str(item.get("ISIN")),
+        exchange=_as_str(item.get("exchange_short_name")) or "",
+        exchange_id=int(exchange_id) if isinstance(exchange_id, (int, float)) else None,
+        country=_as_str(item.get("country")) or "",
+        currency=_as_str(item.get("currency_code")) or "",
+        link=_as_str(item.get("link")) or "",
+        price=price,
+        active=bool(item.get("active", True)),
+        parent_id=int(parent_id) if isinstance(parent_id, (int, float)) else None,
+        ticker=_as_str(item.get("ticker")),
+    )
+
+
+def _parse_exchange(item: Any) -> Exchange | None:
+    """Convert one raw exchange entry to an :class:`Exchange`."""
+    if not isinstance(item, dict):
+        return None
+    try:
+        exchange_id = int(item["id"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return Exchange(
+        id=exchange_id,
+        name=_as_str(item.get("long_name")) or _as_str(item.get("short_name")) or "",
+        short_name=_as_str(item.get("short_name")) or "",
+        country=_as_str(item.get("country")) or "",
+        time_zone=_as_str(item.get("time_zone")),
+        market_link=_as_str(item.get("market_link")),
+    )
+
+
+def _as_float(value: Any) -> float | None:
+    return float(value) if isinstance(value, (int, float)) else None
+
+
+def _as_int(value: Any) -> int | None:
+    return int(value) if isinstance(value, (int, float)) else None
+
+
+def _as_str(value: Any) -> str | None:
+    return str(value) if isinstance(value, str) and value else None
 
 

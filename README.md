@@ -1,13 +1,13 @@
 # investing-api
 
-Async Python client for Investing.com authentication. The package currently
-implements sign-in and sign-out only; portfolio and market data operations
-are not supported.
+Async Python client for Investing.com authentication and instrument search.
+The package implements sign-in, sign-out, and instrument search (by name,
+symbol, or ISIN); portfolio operations are not supported.
 
 ## Documentation
 
-- [Library usage](docs/usage/README.md): login, session handling, logout, and error
-  behavior.
+- [Library usage](docs/usage/README.md): login, session handling, logout,
+  search, and error behavior.
 - [Implemented Investing.com endpoints](docs/endpoints/README.md): endpoint
   sequence, request shape, and response handling.
 
