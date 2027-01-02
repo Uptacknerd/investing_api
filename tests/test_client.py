@@ -4,6 +4,7 @@ import json
 from typing import ClassVar
 
 import httpx
+import investing_api.client as client_module
 import pytest
 from investing_api import (
     AuthenticationChallengeError,
@@ -12,7 +13,6 @@ from investing_api import (
     InvestingSession,
     LogoutError,
 )
-import investing_api.client as client_module
 
 
 class FakeResponse:
