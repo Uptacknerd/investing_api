@@ -1,103 +1,58 @@
-"""Tests for Investing.com browser authentication."""
+"""Tests for Investing.com HTTP authentication."""
 
 import json
+from typing import ClassVar
 
-import investing_api.client as client_module
+import httpx
 import pytest
 from investing_api import (
     AuthenticationChallengeError,
     AuthenticationError,
     InvestingClient,
+    InvestingSession,
     LogoutError,
 )
+import investing_api.client as client_module
 
 
-class FakeLocator:
-    def __init__(self, page, label: str) -> None:
-        self.page = page
-        self.label = label
+class FakeResponse:
+    def __init__(
+        self,
+        *,
+        json_data=None,
+        text="",
+        status_code=200,
+    ) -> None:
+        self._json_data = json_data
+        self.text = text
+        self.status_code = status_code
 
     @property
-    def last(self):
-        return self
+    def is_error(self) -> bool:
+        return self.status_code >= 400
 
-    @property
-    def first(self):
-        return self
+    def json(self):
+        if self._json_data is None:
+            raise ValueError("no JSON")
+        return self._json_data
 
-    async def click(self) -> None:
-        self.page.calls.append(("click", self.label))
-
-    async def fill(self, value: str) -> None:
-        self.page.calls.append(("fill", self.label, value))
-
-    async def wait_for(self, *, state: str, timeout: int | None = None) -> None:
-        self.page.calls.append(("wait_for", self.label, state))
-        if self.label == "Sign out" and not self.page.login_success:
-            raise client_module.PlaywrightTimeoutError("sign-in failed")
-        if self.label == "Sign In" and not self.page.logout_success:
-            raise client_module.PlaywrightTimeoutError("sign-out failed")
-
-    async def inner_text(self) -> str:
-        return self.page.body_text
+    def raise_for_status(self) -> None:
+        if self.is_error:
+            request = httpx.Request("GET", "https://www.investing.com/")
+            raise httpx.HTTPStatusError(
+                "error", request=request, response=httpx.Response(self.status_code)
+            )
 
 
-class FakePage:
-    def __init__(self, *, login_success: bool, logout_success: bool = True) -> None:
-        self.login_success = login_success
-        self.logout_success = logout_success
-        self.body_text = "CAPTCHA verification required" if not login_success else ""
-        self.calls = []
+class FakeAsyncClient:
+    instances: ClassVar[list["FakeAsyncClient"]] = []
 
-    async def goto(self, url: str, *, wait_until: str) -> None:
-        self.calls.append(("goto", url))
-
-    def locator(self, selector: str) -> FakeLocator:
-        return FakeLocator(self, selector)
-
-    def get_by_role(self, role: str, *, name: str, exact: bool) -> FakeLocator:
-        return FakeLocator(self, name)
-
-    def get_by_text(self, text: str, *, exact: bool) -> FakeLocator:
-        return FakeLocator(self, text)
-
-
-class FakeContext:
-    def __init__(self, page: FakePage, storage_state=None) -> None:
-        self.page = page
-        self.received_storage_state = storage_state
-
-    async def new_page(self) -> FakePage:
-        return self.page
-
-    async def storage_state(self) -> dict[str, object]:
-        return {"cookies": [{"name": "session", "value": "test-session-secret"}]}
-
-
-class FakeBrowser:
-    def __init__(self, context: FakeContext) -> None:
-        self.context = context
-        self.closed = False
-
-    async def new_context(self, *, storage_state=None) -> FakeContext:
-        self.context.received_storage_state = storage_state
-        return self.context
-
-    async def close(self) -> None:
-        self.closed = True
-
-
-class FakeChromium:
-    def __init__(self, browser: FakeBrowser) -> None:
-        self.browser = browser
-
-    async def launch(self, *, headless: bool) -> FakeBrowser:
-        return self.browser
-
-
-class FakePlaywrightManager:
-    def __init__(self, browser: FakeBrowser) -> None:
-        self.chromium = FakeChromium(browser)
+    def __init__(self, *, responses=None, cookies=None, **kwargs) -> None:
+        self.responses = list(responses or [])
+        self.cookies = cookies or httpx.Cookies()
+        self.init_kwargs = kwargs
+        self.requests = []
+        FakeAsyncClient.instances.append(self)
 
     async def __aenter__(self):
         return self
@@ -105,72 +60,111 @@ class FakePlaywrightManager:
     async def __aexit__(self, *exc: object) -> None:
         return None
 
+    async def get(self, url, **kwargs):
+        self.requests.append(("get", url, kwargs))
+        return self.responses.pop(0)
 
-def install_fake_browser(monkeypatch, *, login_success: bool, logout_success: bool = True):
-    page = FakePage(login_success=login_success, logout_success=logout_success)
-    context = FakeContext(page)
-    browser = FakeBrowser(context)
-    manager = FakePlaywrightManager(browser)
-    monkeypatch.setattr(client_module, "async_playwright", lambda: manager)
-    return page, context, browser
-
-
-async def test_login_returns_session_state_and_closes_browser(monkeypatch):
-    page, _, browser = install_fake_browser(monkeypatch, login_success=True)
-
-    session = await InvestingClient().login("person@example.com", "example-password")
-
-    assert json.loads(session.storage_state_json) == {
-        "cookies": [{"name": "session", "value": "test-session-secret"}]
-    }
-    assert "test-session-secret" not in repr(session)
-    assert ("fill", 'input[data-test="email-input"]', "person@example.com") in page.calls
-    assert (
-        "fill",
-        'input[data-test="password-input"]',
-        "example-password",
-    ) in page.calls
-    assert browser.closed
+    async def post(self, url, **kwargs):
+        self.requests.append(("post", url, kwargs))
+        return self.responses.pop(0)
 
 
-async def test_login_raises_challenge_error_without_bypassing_challenge(monkeypatch):
-    _, _, browser = install_fake_browser(monkeypatch, login_success=False)
+@pytest.fixture(autouse=True)
+def _reset_instances():
+    FakeAsyncClient.instances = []
+    yield
+    FakeAsyncClient.instances = []
+
+
+def install_fake_http(monkeypatch, *, responses, cookies=None):
+    def create_client(**kwargs):
+        client_cookies = kwargs.pop("cookies", None) or cookies or httpx.Cookies()
+        return FakeAsyncClient(
+            responses=responses,
+            cookies=client_cookies,
+            **kwargs,
+        )
+
+    monkeypatch.setattr(client_module.httpx, "AsyncClient", create_client)
+
+
+async def test_login_returns_session_and_keeps_credentials_private(monkeypatch):
+    install_fake_http(
+        monkeypatch,
+        responses=[
+            FakeResponse(),
+            FakeResponse(),
+            FakeResponse(json_data={"response": "ok"}),
+        ],
+        cookies=httpx.Cookies({"ses_id": "test-session-secret"}),
+    )
+
+    investing_client = InvestingClient()
+    outcome = await investing_client.login("person@example.com", "example-password")
+
+    assert outcome.status.value == "success"
+    assert investing_client.session is not None
+    assert "test-session-secret" not in repr(investing_client.session)
+    client = FakeAsyncClient.instances[0]
+    post_request = next(request for request in client.requests if request[0] == "post")
+    assert post_request[2]["files"]["email"] == (None, "person@example.com")
+    assert post_request[2]["files"]["password"] == (None, "example-password")
+
+
+async def test_login_raises_challenge_error(monkeypatch):
+    install_fake_http(
+        monkeypatch,
+        responses=[
+            FakeResponse(),
+            FakeResponse(),
+            FakeResponse(text="CAPTCHA verification required", status_code=403),
+        ],
+    )
 
     with pytest.raises(AuthenticationChallengeError, match="human verification"):
         await InvestingClient().login("person@example.com", "example-password")
 
-    assert browser.closed
-
 
 async def test_login_raises_authentication_error_for_rejected_credentials(monkeypatch):
-    page, _, _ = install_fake_browser(monkeypatch, login_success=False)
-    page.body_text = "Invalid email or password"
+    install_fake_http(
+        monkeypatch,
+        responses=[
+            FakeResponse(),
+            FakeResponse(),
+            FakeResponse(json_data={"response": "error", "msg": "invalid_password"}),
+        ],
+    )
 
-    with pytest.raises(AuthenticationError, match="sign-in did not complete"):
+    with pytest.raises(AuthenticationError, match="rejected"):
         await InvestingClient().login("person@example.com", "example-password")
 
 
-async def test_logout_uses_session_storage_state_and_closes_browser(monkeypatch):
-    _, _, _ = install_fake_browser(monkeypatch, login_success=True)
-    session = await InvestingClient().login("person@example.com", "example-password")
-    _, context, browser = install_fake_browser(monkeypatch, login_success=True)
+async def test_logout_uses_session_cookies(monkeypatch):
+    install_fake_http(
+        monkeypatch,
+        responses=[FakeResponse()],
+    )
+    session = InvestingSession(
+        cookies_json=json.dumps([{"name": "ses_id", "value": "test-session"}]),
+        auth_response_json="{}",
+    )
 
     await InvestingClient().logout(session)
 
-    assert context.received_storage_state == json.loads(session.storage_state_json)
-    assert browser.closed
+    client = FakeAsyncClient.instances[0]
+    assert client.cookies.get("ses_id") == "test-session"
+    assert client.requests[0][0] == "get"
 
 
-async def test_logout_reports_if_sign_out_does_not_complete(monkeypatch):
-    _, _, _ = install_fake_browser(
-        monkeypatch, login_success=True, logout_success=False
+async def test_logout_reports_http_failure(monkeypatch):
+    install_fake_http(
+        monkeypatch,
+        responses=[FakeResponse(status_code=500)],
     )
-    session = await InvestingClient().login("person@example.com", "example-password")
-    _, _, browser = install_fake_browser(
-        monkeypatch, login_success=True, logout_success=False
+    session = InvestingSession(
+        cookies_json=json.dumps([{"name": "ses_id", "value": "test-session"}]),
+        auth_response_json="{}",
     )
 
-    with pytest.raises(LogoutError, match="sign-out did not complete"):
+    with pytest.raises(LogoutError, match="sign-out request failed"):
         await InvestingClient().logout(session)
-
-    assert browser.closed

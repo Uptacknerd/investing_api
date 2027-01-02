@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 from datetime import date
-from typing import Any, Self
+from typing import Any
+
+from typing_extensions import Self
 
 import httpx
 from connectors_contract import (
